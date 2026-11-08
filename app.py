@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 import csv
 import io
 import os
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 
@@ -73,8 +75,10 @@ def admin_required(f):
 
 
 def get_db():
-    import mysql.connector
-    return mysql.connector.connect(**DB_CONFIG)
+    database_url = os.getenv('DATABASE_URL')
+    if database_url:
+        return psycopg2.connect(database_url, sslmode=os.getenv('DB_SSLMODE', 'require'))
+    return psycopg2.connect(**DB_CONFIG, sslmode=os.getenv('DB_SSLMODE', 'require'))
 
 
 def ensure_admin():
@@ -84,8 +88,6 @@ def ensure_admin():
     seconds because the database may take time to accept connections.
     """
     import time
-    import mysql.connector
-
     for intento in range(30):
         try:
             db = get_db()
@@ -110,9 +112,9 @@ def ensure_admin():
             cursor.close()
             db.close()
             return
-        except mysql.connector.Error as e:
-            # Another worker may have created it (email is UNIQUE), or the DB is still starting.
-            if getattr(e, 'errno', None) == 1062:  # ER_DUP_ENTRY
+        except psycopg2.Error as e:
+            # Another worker may have created it, or the database is still starting.
+            if getattr(e, 'pgcode', None) == '23505':
                 return
             time.sleep(1)
     print("[OpenRepair] No se pudo verificar el admin inicial (DB no disponible).")
@@ -139,7 +141,7 @@ def inject_pendientes():
     if 'user_id' not in session:
         return {'pendientes_count': 0}
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
     cursor.execute("SELECT COUNT(*) as total FROM reparaciones WHERE estado != 'Entregado'")
     count = cursor.fetchone()['total']
     cursor.close()
@@ -158,7 +160,7 @@ def login():
 
         try:
             db = get_db()
-            cursor = db.cursor(dictionary=True)
+            cursor = db.cursor(cursor_factory=RealDictCursor)
             cursor.execute("SELECT * FROM usuarios WHERE email = %s", (email,))
             user = cursor.fetchone()
             cursor.close()
@@ -194,7 +196,7 @@ def logout():
 @login_required
 def dashboard():
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
 
     cursor.execute("SELECT COUNT(*) as total FROM reparaciones WHERE estado != 'Entregado'")
     pendientes = cursor.fetchone()['total']
@@ -258,21 +260,24 @@ def nueva_entrada():
             return redirect(url_for('nueva_entrada'))
 
         db = get_db()
-        cursor = db.cursor(dictionary=True)
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         cursor.execute("SELECT * FROM clientes WHERE telefono = %s OR email = %s", (telefono, email))
         cliente = cursor.fetchone()
 
         if not cliente:
-            cursor.execute("INSERT INTO clientes (nombre, telefono, email) VALUES (%s, %s, %s)", (nombre, telefono, email))
+            cursor.execute("INSERT INTO clientes (nombre, telefono, email) VALUES (%s, %s, %s) RETURNING id", (nombre, telefono, email))
+            cliente_id = cursor.fetchone()['id']
             db.commit()
-            cliente_id = cursor.lastrowid
         else:
             cliente_id = cliente['id']
 
         # Atomic yearly counter prevents duplicate codes under concurrent requests.
         year = datetime.now().year
-        cursor.execute("INSERT INTO contadores (year, ultimo_num) VALUES (%s, 1) ON DUPLICATE KEY UPDATE ultimo_num = ultimo_num + 1", (year,))
+        cursor.execute("""
+            INSERT INTO contadores (year, ultimo_num) VALUES (%s, 1)
+            ON CONFLICT (year) DO UPDATE SET ultimo_num = contadores.ultimo_num + 1
+        """, (year,))
         cursor.execute("SELECT ultimo_num FROM contadores WHERE year = %s", (year,))
         num = cursor.fetchone()['ultimo_num']
         codigo = f"REP-{year}-{num:05d}"
@@ -280,8 +285,9 @@ def nueva_entrada():
         cursor.execute("""
             INSERT INTO reparaciones (codigo, cliente_id, tipo_dispositivo, marca, modelo, averia, observaciones)
             VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
         """, (codigo, cliente_id, tipo, marca, modelo, averia, observaciones))
-        reparacion_id = cursor.lastrowid
+        reparacion_id = cursor.fetchone()['id']
 
         cursor.execute("INSERT INTO historial_estados (reparacion_id, estado, tecnico) VALUES (%s, 'Recibido', %s)", (reparacion_id, session.get('user_nombre', 'Técnico')))
         db.commit()
@@ -328,7 +334,7 @@ def reparaciones():
     filtro, fecha_desde, fecha_hasta, tipo_dispositivo, cliente_nombre, page, fecha_desde_str, fecha_hasta_str = _get_filtros_from_request()
 
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
 
     where_sql, params = _construir_where_filtros(filtro, fecha_desde, fecha_hasta, tipo_dispositivo, cliente_nombre)
 
@@ -376,7 +382,7 @@ FLUJO_ESTADOS = {
 @login_required
 def detalle_reparacion(codigo):
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
 
     cursor.execute("""
         SELECT r.*, c.nombre as cliente_nombre, c.telefono as cliente_telefono,
@@ -408,7 +414,7 @@ def cambiar_estado(codigo):
     nuevo_estado = request.form.get('nuevo_estado')
 
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
 
     cursor.execute("SELECT * FROM reparaciones WHERE codigo = %s", (codigo,))
     rep = cursor.fetchone()
@@ -436,7 +442,7 @@ def enviar_presupuesto(codigo):
     presupuesto = request.form.get('presupuesto', type=float)
 
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
     cursor.execute("SELECT * FROM reparaciones WHERE codigo = %s", (codigo,))
     rep = cursor.fetchone()
 
@@ -470,7 +476,7 @@ def precio_final(codigo):
 @login_required
 def editar_reparacion(codigo):
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
     cursor.execute("SELECT * FROM reparaciones WHERE codigo = %s", (codigo,))
     rep = cursor.fetchone()
 
@@ -506,7 +512,7 @@ def editar_reparacion(codigo):
 @login_required
 def eliminar_reparacion(codigo):
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
     cursor.execute("SELECT id FROM reparaciones WHERE codigo = %s", (codigo,))
     rep = cursor.fetchone()
 
@@ -533,7 +539,7 @@ def clientes():
         page = 1
 
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
 
     cursor.execute("SELECT COUNT(*) as total FROM clientes")
     total = cursor.fetchone()['total']
@@ -559,7 +565,7 @@ def clientes():
 @login_required
 def detalle_cliente(id):
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
 
     cursor.execute("SELECT * FROM clientes WHERE id = %s", (id,))
     cliente = cursor.fetchone()
@@ -585,7 +591,7 @@ def detalle_cliente(id):
 @login_required
 def editar_cliente(id):
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
     cursor.execute("SELECT * FROM clientes WHERE id = %s", (id,))
     cliente = cursor.fetchone()
 
@@ -635,7 +641,7 @@ def api_buscar():
         return jsonify({'reparaciones': [], 'clientes': []})
 
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
 
     cursor.execute("""
         SELECT r.*, c.nombre as cliente_nombre
@@ -665,7 +671,7 @@ def api_buscar_cliente():
         return jsonify([])
 
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
     cursor.execute("""
         SELECT * FROM clientes
         WHERE nombre LIKE %s OR telefono LIKE %s OR email LIKE %s
@@ -681,7 +687,7 @@ def api_buscar_cliente():
 @login_required
 def ver_pdf(codigo):
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
     cursor.execute("""
         SELECT r.*, c.nombre as nombre_cliente, c.telefono, c.email
         FROM reparaciones r
@@ -721,7 +727,7 @@ def exportar_csv():
     filtro, fecha_desde, fecha_hasta, tipo_dispositivo, cliente_nombre, _, fecha_desde_str, fecha_hasta_str = _get_filtros_from_request()
 
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
     where_sql, params = _construir_where_filtros(filtro, fecha_desde, fecha_hasta, tipo_dispositivo, cliente_nombre)
 
     cursor.execute(f"""
@@ -766,7 +772,7 @@ def exportar_csv():
 @admin_required
 def admin_panel():
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
     cursor.execute("SELECT id, nombre, email, rol, created_at FROM usuarios ORDER BY id")
     usuarios = cursor.fetchall()
     cursor.close()
@@ -790,7 +796,7 @@ def crear_usuario():
         rol = 'tecnico'
 
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
 
     cursor.execute("SELECT id FROM usuarios WHERE email = %s", (email,))
     if cursor.fetchone():
@@ -818,7 +824,7 @@ def eliminar_usuario(id):
         return redirect(url_for('admin_panel'))
 
     db = get_db()
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
     cursor.execute("SELECT id, nombre FROM usuarios WHERE id = %s", (id,))
     usuario = cursor.fetchone()
 
@@ -846,18 +852,18 @@ def sct_nueva_reparacion():
         if not nombre or not telefono and not email:
             flash('El nombre y un contacto son obligatorios.', 'error')
             return render_template('sct_nueva_reparacion.html')
-        db = get_db(); cur = db.cursor(dictionary=True)
-        cur.execute('SELECT id FROM clientes WHERE (email = %s AND email <> "") OR (telefono = %s AND telefono <> "") LIMIT 1', (email, telefono))
+        db = get_db(); cur = db.cursor(cursor_factory=RealDictCursor)
+        cur.execute('SELECT id FROM clientes WHERE (email = %s AND email <> '') OR (telefono = %s AND telefono <> '') LIMIT 1', (email, telefono))
         cliente = cur.fetchone()
         if cliente:
             cliente_id = cliente['id']
             cur.execute('UPDATE clientes SET nombre=%s, apellido=%s, empresa=%s, telefono=%s, email=%s, tipo_cliente=%s, contacto_preferido=%s WHERE id=%s', (nombre, request.form.get('apellido','').strip(), request.form.get('empresa','').strip(), telefono, email, request.form.get('tipo_cliente','individual'), request.form.get('contacto_preferido','telefono'), cliente_id))
         else:
-            cur.execute('INSERT INTO clientes (nombre, apellido, empresa, telefono, email, tipo_cliente, contacto_preferido) VALUES (%s,%s,%s,%s,%s,%s,%s)', (nombre, request.form.get('apellido','').strip(), request.form.get('empresa','').strip(), telefono, email, request.form.get('tipo_cliente','individual'), request.form.get('contacto_preferido','telefono')))
-            cliente_id = cur.lastrowid
+            cur.execute('INSERT INTO clientes (nombre, apellido, empresa, telefono, email, tipo_cliente, contacto_preferido) VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id', (nombre, request.form.get('apellido','').strip(), request.form.get('empresa','').strip(), telefono, email, request.form.get('tipo_cliente','individual'), request.form.get('contacto_preferido','telefono')))
+            cliente_id = cur.fetchone()['id']
         codigo = 'SCT-' + secrets.token_hex(4).upper()
         cur.execute('''INSERT INTO reparaciones (codigo, cliente_id, tipo_dispositivo, categoria_dispositivo, marca, modelo, numero_serie, color, averia, condicion, accesorios, prioridad, fecha_prevista, notas_internas, notas_cliente, estado, moneda) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Recibido','AUD')''', (codigo, cliente_id, request.form.get('categoria','Other electronics'), request.form.get('categoria','Other electronics'), request.form.get('marca','').strip(), request.form.get('modelo','').strip(), request.form.get('numero_serie','').strip(), request.form.get('color','').strip(), request.form.get('averia','').strip(), request.form.get('condicion','').strip(), request.form.get('accesorios','').strip(), request.form.get('prioridad','normal'), request.form.get('fecha_prevista') or None, request.form.get('notas_internas','').strip(), request.form.get('notas_cliente','').strip()))
-        rep_id = cur.lastrowid
+        rep_id = cur.fetchone()['id']
         cur.execute('INSERT INTO historial_estados (reparacion_id, estado, tecnico, nota) VALUES (%s,%s,%s,%s)', (rep_id, 'Recibido', session.get('user_nombre'), 'Entrada creada en SCT'))
         db.commit(); cur.close(); db.close()
         flash(f'Reparación {codigo} creada correctamente.', 'success')
@@ -869,7 +875,7 @@ def sct_nueva_reparacion():
 @login_required
 def sct_reparaciones():
     q = request.args.get('q', '').strip(); estado = request.args.get('estado', '').strip()
-    db = get_db(); cur = db.cursor(dictionary=True)
+    db = get_db(); cur = db.cursor(cursor_factory=RealDictCursor)
     clauses = []; params = []
     if q:
         clauses.append('(r.codigo LIKE %s OR c.nombre LIKE %s OR c.apellido LIKE %s OR c.telefono LIKE %s OR r.modelo LIKE %s)'); params.extend([f'%{q}%'] * 5)
@@ -884,7 +890,7 @@ def sct_reparaciones():
 @app.route('/sct/clientes')
 @login_required
 def sct_clientes():
-    q = request.args.get('q', '').strip(); db = get_db(); cur = db.cursor(dictionary=True)
+    q = request.args.get('q', '').strip(); db = get_db(); cur = db.cursor(cursor_factory=RealDictCursor)
     where = 'WHERE c.nombre LIKE %s OR c.apellido LIKE %s OR c.empresa LIKE %s OR c.email LIKE %s OR c.telefono LIKE %s' if q else ''
     params = tuple([f'%{q}%'] * 5) if q else ()
     cur.execute(f'''SELECT c.*, COUNT(r.id) AS n_reparaciones FROM clientes c LEFT JOIN reparaciones r ON r.cliente_id=c.id {where} GROUP BY c.id ORDER BY c.created_at DESC''', params); clientes = cur.fetchall()
@@ -894,7 +900,7 @@ def sct_clientes():
 @app.route('/sct/clientes/<int:id>')
 @login_required
 def sct_detalle_cliente(id):
-    db = get_db(); cur = db.cursor(dictionary=True); cur.execute('SELECT * FROM clientes WHERE id=%s', (id,)); cliente = cur.fetchone()
+    db = get_db(); cur = db.cursor(cursor_factory=RealDictCursor); cur.execute('SELECT * FROM clientes WHERE id=%s', (id,)); cliente = cur.fetchone()
     if not cliente: cur.close(); db.close(); flash('Cliente no encontrado.', 'error'); return redirect(url_for('sct_clientes'))
     cur.execute('SELECT * FROM reparaciones WHERE cliente_id=%s ORDER BY created_at DESC', (id,)); reparaciones = cur.fetchall(); cur.close(); db.close()
     return render_template('cliente.html', cliente=cliente, reparaciones=reparaciones)
